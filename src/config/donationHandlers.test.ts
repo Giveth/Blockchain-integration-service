@@ -1,6 +1,7 @@
 import { expect } from 'chai';
 import {
   isDonationHandlerAddress,
+  isNativeDonationAccepted,
   getDonationHandlerAddresses,
   DONATION_HANDLER_ADDRESSES,
 } from './donationHandlers';
@@ -80,6 +81,45 @@ describe('Donation Handlers Config', () => {
       const addresses = getDonationHandlerAddresses(999999);
       expect(addresses).to.be.an('array');
       expect(addresses).to.have.lengthOf(0);
+    });
+  });
+
+  describe('isNativeDonationAccepted', () => {
+    const LEGACY = '0x6e349C56F512cB4250276BF36335c8dd618944A1';
+    const CUTOFF = 87_732_731;
+
+    it('accepts legacy Polygon native donations before the cutoff', () => {
+      expect(isNativeDonationAccepted(NetworkId.POLYGON, LEGACY, CUTOFF - 1)).to
+        .be.true;
+    });
+
+    it('rejects legacy Polygon native donations from the cutoff on', () => {
+      expect(isNativeDonationAccepted(NetworkId.POLYGON, LEGACY, CUTOFF)).to.be
+        .false;
+      expect(
+        isNativeDonationAccepted(
+          NetworkId.POLYGON,
+          LEGACY.toLowerCase(),
+          CUTOFF + 1,
+        ),
+      ).to.be.false;
+    });
+
+    it('fails closed when the block is unknown', () => {
+      expect(isNativeDonationAccepted(NetworkId.POLYGON, LEGACY, undefined)).to
+        .be.false;
+      expect(isNativeDonationAccepted(NetworkId.POLYGON, LEGACY, null)).to.be
+        .false;
+    });
+
+    it('has no cutoff for the current Polygon handler', () => {
+      expect(
+        isNativeDonationAccepted(
+          NetworkId.POLYGON,
+          '0x4102E15f4621Fc45fCe8E07442A702BD49fcea4b',
+          CUTOFF + 1,
+        ),
+      ).to.be.true;
     });
   });
 });
