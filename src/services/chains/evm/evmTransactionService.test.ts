@@ -1263,11 +1263,12 @@ describe('EvmTransactionService', () => {
       token: string;
       amountRaw: ethers.BigNumber;
       logIndex: number;
+      blockNumber?: number;
     }): ethers.providers.Log => ({
       address: params.emitter,
       blockHash:
         '0xabcd000000000000000000000000000000000000000000000000000000000000',
-      blockNumber: 12345,
+      blockNumber: params.blockNumber ?? 12345,
       data: '0x' + params.amountRaw.toHexString().slice(2).padStart(64, '0'),
       logIndex: params.logIndex,
       removed: false,
@@ -1413,6 +1414,123 @@ describe('EvmTransactionService', () => {
           tokenAddress: USDC_POLYGON,
         }),
       );
+    });
+
+    describe('legacy Polygon handler native-token cutoff (GSEC-2026-002)', () => {
+      const LEGACY_POLYGON_HANDLER =
+        '0x6e349C56F512cB4250276BF36335c8dd618944A1';
+      const CUTOFF_BLOCK = 87_732_731;
+      const DONOR = '0x1111111111111111111111111111111111111111';
+
+      const verifyLegacyNative = (blockNumber: number) => {
+        installProvider(137, { from: DONOR, to: LEGACY_POLYGON_HANDLER }, [
+          donationMadeLog({
+            emitter: LEGACY_POLYGON_HANDLER,
+            recipient: PROJECT_RECIPIENT,
+            token: NATIVE_40,
+            amountRaw: ethers.utils.parseUnits('5', 18),
+            logIndex: 0,
+            blockNumber,
+          }),
+        ]);
+        return evmTransactionService.getTransactionInfo({
+          txHash: TX_HASH,
+          networkId: 137,
+          symbol: 'POL',
+          fromAddress: DONOR,
+          toAddress: PROJECT_RECIPIENT,
+          amount: 5,
+          timestamp: 1600000000,
+        });
+      };
+
+      it('credits a native donation made before the cutoff', async () => {
+        const result = await verifyLegacyNative(CUTOFF_BLOCK - 1);
+        expect(result.amount).to.equal(5);
+        expect(result.to.toLowerCase()).to.equal(PROJECT_RECIPIENT);
+      });
+
+      it('rejects a native donation made at the cutoff block', async () => {
+        await expectToAddressMismatch(verifyLegacyNative(CUTOFF_BLOCK));
+      });
+
+      it('rejects a native donation made after the cutoff', async () => {
+        await expectToAddressMismatch(verifyLegacyNative(CUTOFF_BLOCK + 1000));
+      });
+
+      it('does not credit the handler payout from the trace in an AA transaction past the cutoff', async () => {
+        const amountRaw = ethers.utils.parseUnits('5', 18);
+        installProvider(137, { from: ATTACKER, to: ENTRYPOINT_ADDRESS }, [
+          donationMadeLog({
+            emitter: LEGACY_POLYGON_HANDLER,
+            recipient: PROJECT_RECIPIENT,
+            token: NATIVE_40,
+            amountRaw,
+            logIndex: 0,
+            blockNumber: CUTOFF_BLOCK + 1000,
+          }),
+          userOperationEventLog(SMART_ACCOUNT, 1),
+        ]);
+        // The trace shows the handler paying the project more than the
+        // smart account sent it: the over-summed batch payout.
+        (providers.get(137) as { send: sinon.SinonStub }).send = sinon
+          .stub()
+          .withArgs('debug_traceTransaction')
+          .resolves({
+            from: ATTACKER,
+            to: ENTRYPOINT_ADDRESS,
+            value: '0x0',
+            calls: [
+              {
+                from: SMART_ACCOUNT,
+                to: LEGACY_POLYGON_HANDLER,
+                value: '0x1',
+                calls: [
+                  {
+                    from: LEGACY_POLYGON_HANDLER,
+                    to: PROJECT_RECIPIENT,
+                    value: amountRaw.toHexString(),
+                  },
+                ],
+              },
+            ],
+          });
+
+        await expectToAddressMismatch(
+          evmTransactionService.getTransactionInfo({
+            txHash: TX_HASH,
+            networkId: 137,
+            symbol: 'POL',
+            fromAddress: SMART_ACCOUNT,
+            toAddress: PROJECT_RECIPIENT,
+            amount: 5,
+            timestamp: 1600000000,
+          }),
+        );
+      });
+
+      it('still credits the current Polygon handler after the cutoff', async () => {
+        installProvider(137, { from: DONOR, to: POLYGON_HANDLER }, [
+          donationMadeLog({
+            emitter: POLYGON_HANDLER,
+            recipient: PROJECT_RECIPIENT,
+            token: NATIVE_40,
+            amountRaw: ethers.utils.parseUnits('5', 18),
+            logIndex: 0,
+            blockNumber: CUTOFF_BLOCK + 1000,
+          }),
+        ]);
+        const result = await evmTransactionService.getTransactionInfo({
+          txHash: TX_HASH,
+          networkId: 137,
+          symbol: 'POL',
+          fromAddress: DONOR,
+          toAddress: PROJECT_RECIPIENT,
+          amount: 5,
+          timestamp: 1600000000,
+        });
+        expect(result.amount).to.equal(5);
+      });
     });
 
     it('reports the handler amount, not a larger forged amount, for the same recipient', async () => {
@@ -2189,6 +2307,68 @@ describe('EvmTransactionService', () => {
       expect(result.logs.map((l) => l.transactionHash)).to.deep.equal([
         '0xh1',
         '0xh2',
+      ]);
+    });
+
+    it('drops legacy Polygon handler native events from its cutoff block on (GSEC-2026-002)', async () => {
+      const CUTOFF_BLOCK = 87_732_731;
+      setProvider(NetworkId.POLYGON);
+      provider.getBlockNumber.resolves(CUTOFF_BLOCK + 10_000);
+      const handlers = getDonationHandlerAddresses(NetworkId.POLYGON);
+      const legacyIndex = handlers.findIndex(
+        (h) => h.toLowerCase() === '0x6e349c56f512cb4250276bf36335c8dd618944a1',
+      );
+      expect(legacyIndex).to.be.greaterThan(-1);
+      const legacyLogs = [
+        makeLog({
+          recipient40: RECIP,
+          token40: NATIVE_40,
+          amount: '1',
+          blockNumber: CUTOFF_BLOCK - 1,
+          logIndex: 0,
+          transactionHash: '0xbefore',
+        }),
+        makeLog({
+          recipient40: RECIP,
+          token40: NATIVE_40,
+          amount: '2',
+          blockNumber: CUTOFF_BLOCK,
+          logIndex: 0,
+          transactionHash: '0xat',
+        }),
+        makeLog({
+          recipient40: RECIP,
+          token40: ERC20,
+          amount: '3',
+          blockNumber: CUTOFF_BLOCK + 1,
+          logIndex: 0,
+          transactionHash: '0xerc20after',
+        }),
+      ];
+      const currentLogs = [
+        makeLog({
+          recipient40: RECIP,
+          token40: NATIVE_40,
+          amount: '4',
+          blockNumber: CUTOFF_BLOCK + 2,
+          logIndex: 0,
+          transactionHash: '0xcurrentafter',
+        }),
+      ];
+      provider.getLogs.callsFake(async (filter: { address: string }) =>
+        filter.address === handlers[legacyIndex] ? legacyLogs : currentLogs,
+      );
+
+      const result = await evmTransactionService.getDonationHandlerLogs(
+        NetworkId.POLYGON,
+        CUTOFF_BLOCK - 100,
+        CUTOFF_BLOCK + 100,
+      );
+
+      expect(result.logs.map((l) => l.transactionHash)).to.deep.equal([
+        '0xbefore',
+        '0xerc20after',
+        '0xcurrentafter',
       ]);
     });
 

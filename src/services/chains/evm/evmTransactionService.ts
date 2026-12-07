@@ -13,6 +13,7 @@ import { getNetworkConfig, getChainType } from '../../../config';
 import {
   getDonationHandlerAddresses,
   isDonationHandlerAddress,
+  isNativeDonationAccepted,
 } from '../../../config/donationHandlers';
 import {
   closeTo,
@@ -34,6 +35,8 @@ const DONATION_MADE_EVENT_SIGNATURE =
 
 // Native token address (used in DonationMade events for ETH/MATIC donations)
 const NATIVE_TOKEN_ADDRESS = '0x0000000000000000000000000000000000000000';
+// NATIVE_TOKEN_ADDRESS as an indexed event topic.
+const NATIVE_TOKEN_TOPIC = ethers.utils.hexZeroPad(NATIVE_TOKEN_ADDRESS, 32);
 
 // Bounded concurrency for enriching DonationMade logs (block-timestamp + tx-
 // sender lookups), so a wide range with many events doesn't burst the RPC with
@@ -1173,6 +1176,16 @@ export class EvmTransactionService implements IChainHandler {
         };
       }
 
+      // A handler event dropped by its native-token cutoff (GSEC-2026-002)
+      // must not be re-credited through the handler's payout in the trace.
+      if (this.hasCutoffRejectedNativeDonation(receipt.logs, networkId)) {
+        logger.warn(
+          'Rejecting AA native donation: handler is past its native-token cutoff',
+          { txHash: tx.hash, networkId, toAddress: input.toAddress },
+        );
+        return null;
+      }
+
       const nativeTransfer = this.findBestMatchingInternalTransfer({
         networkId,
         transfers: internalTransfers,
@@ -1426,6 +1439,23 @@ export class EvmTransactionService implements IChainHandler {
   }
 
   /**
+   * Whether the logs hold a native-token DonationMade event from a known
+   * handler that isNativeDonationAccepted rejects (GSEC-2026-002).
+   */
+  private hasCutoffRejectedNativeDonation(
+    logs: ethers.providers.Log[],
+    networkId: number,
+  ): boolean {
+    return logs.some(
+      (log) =>
+        log.topics[0] === DONATION_MADE_EVENT_SIGNATURE &&
+        log.topics[2]?.toLowerCase() === NATIVE_TOKEN_TOPIC &&
+        isDonationHandlerAddress(networkId, log.address) &&
+        !isNativeDonationAccepted(networkId, log.address, log.blockNumber),
+    );
+  }
+
+  /**
    * Parse DonationMade events from transaction logs
    * Used for both ERC-20 and native token donations through donation handler
    * Event: DonationMade(address indexed recipientAddress, uint256 amount, address indexed tokenAddress, bytes data)
@@ -1479,6 +1509,23 @@ export class EvmTransactionService implements IChainHandler {
 
           const isNativeToken =
             tokenAddress.toLowerCase() === NATIVE_TOKEN_ADDRESS.toLowerCase();
+
+          if (
+            isNativeToken &&
+            !isNativeDonationAccepted(networkId, log.address, log.blockNumber)
+          ) {
+            logger.warn(
+              'Ignoring native DonationMade event from a handler past its native-token cutoff',
+              {
+                networkId,
+                txHash: log.transactionHash,
+                emitter: log.address,
+                blockNumber: log.blockNumber,
+                logIndex: log.logIndex,
+              },
+            );
+            continue;
+          }
 
           donations.push({
             from: senderAddress,
@@ -1646,7 +1693,27 @@ export class EvmTransactionService implements IChainHandler {
           fromBlock,
           toBlock: effectiveTo,
         });
-        rawLogs.push(...logs);
+        // Native donations through a handler past its cutoff can't be
+        // trusted (GSEC-2026-002); see isNativeDonationAccepted.
+        for (const log of logs) {
+          if (
+            log.topics[2]?.toLowerCase() === NATIVE_TOKEN_TOPIC &&
+            !isNativeDonationAccepted(networkId, handler, log.blockNumber)
+          ) {
+            logger.warn(
+              'Ignoring native DonationMade event from a handler past its native-token cutoff',
+              {
+                networkId,
+                txHash: log.transactionHash,
+                handler,
+                blockNumber: log.blockNumber,
+                logIndex: log.logIndex,
+              },
+            );
+            continue;
+          }
+          rawLogs.push(log);
+        }
       } catch (error) {
         throw new BlockchainError(
           BlockchainErrorCode.NETWORK_ERROR,
@@ -2338,58 +2405,6 @@ export class EvmTransactionService implements IChainHandler {
     });
 
     return transactionInfo;
-  }
-
-  async isSwapTransactionToAddress(
-    networkId: number,
-    txHash: string,
-    toAddress: string,
-  ): Promise<boolean> {
-    try {
-      const provider = this.getProvider(networkId);
-      const receipt = await provider.getTransactionReceipt(txHash);
-
-      if (!receipt || !receipt.logs) {
-        logger.debug(
-          'No transaction receipt or logs found for swap validation',
-          {
-            txHash,
-            networkId,
-          },
-        );
-        return false;
-      }
-
-      const transfers = this.parseTransferEvents(receipt.logs);
-      const hasTransferToAddress = transfers.some(
-        (t) => t.to.toLowerCase() === toAddress.toLowerCase(),
-      );
-
-      if (hasTransferToAddress) {
-        logger.debug('Found transfer to target address in swap transaction', {
-          txHash,
-          toAddress,
-        });
-      } else {
-        logger.debug(
-          'No transfer to target address found in swap transaction',
-          {
-            txHash,
-            toAddress,
-          },
-        );
-      }
-
-      return hasTransferToAddress;
-    } catch (error) {
-      logger.error('Error validating swap transaction', {
-        error: error instanceof Error ? error.message : 'Unknown error',
-        txHash,
-        networkId,
-        toAddress,
-      });
-      return false;
-    }
   }
 
   async getTransactionInfo(
