@@ -462,7 +462,9 @@ The service supports verifying donations made through donation handler contracts
 | Network | Contract Address |
 |---------|-----------------|
 | Polygon | `0x4102E15f4621Fc45fCe8E07442A702BD49fcea4b` |
-| Polygon (legacy verification only) | `0x6e349C56F512cB4250276BF36335c8dd618944A1` |
+| Polygon (legacy verification only; native donations cut off at block 87,732,731) | `0x6e349C56F512cB4250276BF36335c8dd618944A1` |
+
+The legacy Polygon handler's `donateManyETH` does not check that the amounts add up to the value sent, so its native-token `DonationMade` events can claim more than the donor paid (GSEC-2026-002). Native-token donations through it are not credited from block 87,732,731 (2026-06-01 UTC) on: single-transaction verification rejects them, and `POST /api/donation-handler-logs` omits those events from its results (each dropped event is logged at warn level). ERC-20 donations through it are still accepted.
 
 ### How It Works
 
@@ -494,7 +496,7 @@ To add support for new donation handler contracts, update the configuration in `
 export const DONATION_HANDLER_ADDRESSES: Record<number, string[]> = {
   [NetworkId.POLYGON]: [
     '0x4102E15f4621Fc45fCe8E07442A702BD49fcea4b', // Active handler
-    '0x6e349C56F512cB4250276BF36335c8dd618944A1', // Legacy handler, no longer used by FE
+    '0x6e349C56F512cB4250276BF36335c8dd618944A1', // Legacy handler, no longer used by FE; native cut off (NATIVE_DONATION_CUTOFF_BLOCKS)
     '0xNEW_HANDLER_ADDRESS', // Add new handlers here
   ],
   [NetworkId.MAINNET]: [
