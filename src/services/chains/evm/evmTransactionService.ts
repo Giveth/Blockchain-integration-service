@@ -455,115 +455,13 @@ export class EvmTransactionService implements IChainHandler {
     }
   }
 
-  private collectValueTransfersFromCallTrace(
-    traceNode: {
-      from?: unknown;
-      to?: unknown;
-      value?: unknown;
-      calls?: unknown;
-    },
-    transfers: InternalValueTransfer[],
-  ): void {
-    if (!traceNode || typeof traceNode !== 'object') {
-      return;
-    }
-
-    const from =
-      typeof traceNode.from === 'string'
-        ? normalizeAddress(traceNode.from)
-        : '';
-    const to =
-      typeof traceNode.to === 'string' ? normalizeAddress(traceNode.to) : '';
-    const value = this.parseTraceValueToBigInt(traceNode.value);
-
-    if (from && to && value > BigInt(0)) {
-      transfers.push({ from, to, value });
-    }
-
-    if (Array.isArray(traceNode.calls)) {
-      for (const call of traceNode.calls) {
-        this.collectValueTransfersFromCallTrace(call, transfers);
-      }
-    }
-  }
-
-  private async getInternalValueTransfers(
-    networkId: number,
-    txHash: string,
-  ): Promise<InternalValueTransfer[]> {
-    const provider = this.getProvider(networkId);
-
-    try {
-      const debugTraceResult = await provider.send('debug_traceTransaction', [
-        txHash,
-        { tracer: 'callTracer' },
-      ]);
-      const transfers: InternalValueTransfer[] = [];
-      this.collectValueTransfersFromCallTrace(debugTraceResult, transfers);
-      return transfers;
-    } catch (debugTraceError) {
-      logger.debug(
-        'debug_traceTransaction is unavailable, trying trace_transaction',
-        {
-          txHash,
-          networkId,
-          error:
-            debugTraceError instanceof Error
-              ? debugTraceError.message
-              : 'Unknown error',
-        },
-      );
-    }
-
-    try {
-      const traceResult = await provider.send('trace_transaction', [txHash]);
-      const calls = Array.isArray(traceResult) ? traceResult : [];
-      const transfers: InternalValueTransfer[] = [];
-
-      for (const call of calls) {
-        if (!call || typeof call !== 'object') {
-          continue;
-        }
-
-        const action = (call as { action?: unknown }).action;
-        if (!action || typeof action !== 'object') {
-          continue;
-        }
-
-        const typedAction = action as {
-          from?: unknown;
-          to?: unknown;
-          value?: unknown;
-        };
-
-        const from =
-          typeof typedAction.from === 'string'
-            ? normalizeAddress(typedAction.from)
-            : '';
-        const to =
-          typeof typedAction.to === 'string'
-            ? normalizeAddress(typedAction.to)
-            : '';
-        const value = this.parseTraceValueToBigInt(typedAction.value);
-
-        if (from && to && value > BigInt(0)) {
-          transfers.push({ from, to, value });
-        }
-      }
-
-      return transfers;
-    } catch (traceError) {
-      logger.warn(
-        'Failed to fetch internal value transfers from tracing RPCs',
-        {
-          txHash,
-          networkId,
-          error:
-            traceError instanceof Error ? traceError.message : 'Unknown error',
-        },
-      );
-      return [];
-    }
+  private movesNativeValue(call: RawTraceCall): boolean {
+    return (
+      !!call.from &&
+      !!call.to &&
+      call.value > BigInt(0) &&
+      ['call', 'create', 'create2'].includes(call.callType)
+    );
   }
 
   private toRawTraceCall(node: unknown): RawTraceCall | null {
@@ -582,7 +480,7 @@ export class EvmTransactionService implements IChainHandler {
       from: typeof typed.from === 'string' ? normalizeAddress(typed.from) : '',
       to: typeof typed.to === 'string' ? normalizeAddress(typed.to) : '',
       value: this.parseTraceValueToBigInt(typed.value),
-      callType: typeof kind === 'string' ? kind.toLowerCase() : 'call',
+      callType: typeof kind === 'string' ? kind.toLowerCase() : '',
     };
   }
 
@@ -591,16 +489,23 @@ export class EvmTransactionService implements IChainHandler {
     return error !== undefined && error !== null && error !== '';
   }
 
-  /**
-   * Value-carrying calls into a DonationHandler, each with the payouts the
-   * handler made inside that call. Returns null when no tracing RPC is
-   * available (or the trace has no call nesting), so callers can tell
-   * "unknown" apart from "nothing matched".
-   */
   private async getHandlerValueCalls(
     networkId: number,
     txHash: string,
   ): Promise<HandlerValueCall[] | null> {
+    const trace = await this.getValueTrace(networkId, txHash);
+    return trace?.handlerCalls ?? null;
+  }
+
+  // Direct transfers and handler attribution must see the same successful
+  // frames. A null result means the RPC could not supply a usable trace.
+  private async getValueTrace(
+    networkId: number,
+    txHash: string,
+  ): Promise<{
+    transfers: InternalValueTransfer[];
+    handlerCalls: HandlerValueCall[];
+  } | null> {
     const provider = this.getProvider(networkId);
     const handlerAddresses = new Set(
       getDonationHandlerAddresses(networkId).map((address) =>
@@ -614,7 +519,16 @@ export class EvmTransactionService implements IChainHandler {
         txHash,
         { tracer: 'callTracer' },
       ]);
+      // Some RPCs ignore the tracer option and return opcode logs instead.
+      // A valid leaf frame can omit calls and still rule out a payout.
+      if (
+        !this.toRawTraceCall(root)?.callType ||
+        (root.calls !== undefined && !Array.isArray(root.calls))
+      ) {
+        throw new Error('Malformed callTracer response');
+      }
       const calls: HandlerValueCall[] = [];
+      const transfers: InternalValueTransfer[] = [];
       // A reverted frame (e.g. one call of a try/catch batch) moved no value,
       // nor did anything under it, so it and its whole subtree are skipped.
       const childrenOf = (node: unknown): unknown[] => {
@@ -640,7 +554,7 @@ export class EvmTransactionService implements IChainHandler {
             call.callType === 'callcode'
           ) {
             collectPayouts(child, handler, payouts);
-          } else if (call.from === handler && call.value > BigInt(0)) {
+          } else if (call.from === handler && this.movesNativeValue(call)) {
             payouts.push({ to: call.to, value: call.value });
           }
         }
@@ -649,6 +563,9 @@ export class EvmTransactionService implements IChainHandler {
         const call = this.toRawTraceCall(node);
         if (!call) {
           return;
+        }
+        if (this.movesNativeValue(call)) {
+          transfers.push(call);
         }
         if (
           handlerAddresses.has(call.to) &&
@@ -666,7 +583,7 @@ export class EvmTransactionService implements IChainHandler {
       if (!this.isRevertedTraceFrame(root)) {
         walk(root);
       }
-      return calls;
+      return { transfers, handlerCalls: calls };
     } catch (debugTraceError) {
       debugTraceTransient = this.isTransientRpcError(debugTraceError);
       logger.debug(
@@ -684,30 +601,44 @@ export class EvmTransactionService implements IChainHandler {
 
     try {
       const result = await provider.send('trace_transaction', [txHash]);
-      const allEntries = (Array.isArray(result) ? result : [])
-        .map((entry: unknown) => {
-          const typed = entry as { action?: unknown; traceAddress?: unknown };
-          const call = this.toRawTraceCall(typed?.action);
-          const traceAddress = typed?.traceAddress;
-          if (!call || !Array.isArray(traceAddress)) {
-            return null;
-          }
-          return {
-            call,
-            path: traceAddress.map(Number),
-            reverted: this.isRevertedTraceFrame(entry),
-          };
-        })
-        .filter(
-          (
-            entry,
-          ): entry is {
-            call: RawTraceCall;
-            path: number[];
-            reverted: boolean;
-          } => entry !== null,
-        );
-      if (allEntries.length === 0) {
+      const allEntries = [];
+      for (const entry of Array.isArray(result) ? result : []) {
+        const path = entry?.traceAddress;
+        // A missing path could hide a reverted ancestor. Discard the trace.
+        if (
+          !Array.isArray(path) ||
+          !path.every((step) => Number.isSafeInteger(step) && step >= 0)
+        ) {
+          throw new Error('Malformed trace_transaction entry');
+        }
+        const call = this.toRawTraceCall(entry.action);
+        if (!call) {
+          throw new Error('Malformed trace_transaction entry');
+        }
+        // Parity creation traces put the new address in result.address.
+        if (entry.type === 'create' || entry.type === 'create2') {
+          call.callType = entry.type;
+          call.to =
+            typeof entry.result?.address === 'string'
+              ? normalizeAddress(entry.result.address)
+              : '';
+        }
+        allEntries.push({
+          call,
+          path,
+          reverted: this.isRevertedTraceFrame(entry),
+        });
+      }
+      // A missing ancestor may have reverted. Check the full set because
+      // providers can return children before their parents.
+      const paths = new Set(allEntries.map(({ path }) => path.join(',')));
+      if (
+        !paths.has('') ||
+        allEntries.some(
+          ({ path }) =>
+            path.length > 0 && !paths.has(path.slice(0, -1).join(',')),
+        )
+      ) {
         if (debugTraceTransient) {
           throw this.traceUnavailableError(networkId, txHash);
         }
@@ -729,8 +660,12 @@ export class EvmTransactionService implements IChainHandler {
 
       const byPath = new Map(entries.map((e) => [e.path.join(','), e.call]));
       const calls: HandlerValueCall[] = [];
+      const transfers: InternalValueTransfer[] = [];
       for (const entry of entries) {
         const { call, path } = entry;
+        if (this.movesNativeValue(call)) {
+          transfers.push(call);
+        }
         if (
           !handlerAddresses.has(call.to) ||
           call.callType !== 'call' ||
@@ -745,8 +680,7 @@ export class EvmTransactionService implements IChainHandler {
               sub.length <= path.length ||
               path.some((step, i) => sub[i] !== step) ||
               candidate.call.from !== call.to ||
-              candidate.call.callType !== 'call' ||
-              candidate.call.value <= BigInt(0)
+              !this.movesNativeValue(candidate.call)
             ) {
               return false;
             }
@@ -766,7 +700,7 @@ export class EvmTransactionService implements IChainHandler {
           }));
         calls.push({ from: call.from, value: call.value, payouts });
       }
-      return calls;
+      return { transfers, handlerCalls: calls };
     } catch (traceError) {
       if (traceError instanceof BlockchainError) {
         throw traceError;
@@ -777,7 +711,7 @@ export class EvmTransactionService implements IChainHandler {
       // its own limit). Anything we can't tell apart counts as unsupported.
       const transient =
         debugTraceTransient || this.isTransientRpcError(traceError);
-      logger.warn('Failed to fetch handler calls from tracing RPCs', {
+      logger.warn('Failed to fetch value trace from tracing RPCs', {
         txHash,
         networkId,
         transient,
@@ -1114,37 +1048,29 @@ export class EvmTransactionService implements IChainHandler {
         nativeDecimals,
       );
 
-      const internalTransfers = await this.getInternalValueTransfers(
-        networkId,
-        tx.hash,
-      );
-
       if (donationTransfer) {
-        const handlerAddresses = new Set(
-          getDonationHandlerAddresses(networkId).map((address) =>
-            normalizeAddress(address),
-          ),
+        const handlerCalls = await this.getHandlerValueCalls(
+          networkId,
+          tx.hash,
         );
-        const expectedFrom = normalizeAddress(input.fromAddress);
-
-        const senderToDonationHandler = internalTransfers
-          .filter((transfer) => handlerAddresses.has(transfer.to))
-          .sort((a, b) => {
-            const aScore = a.from === expectedFrom ? 1 : 0;
-            const bScore = b.from === expectedFrom ? 1 : 0;
-            return bScore - aScore;
-          })[0];
-
-        // Without a trace (RPC has no debug/trace API), attribute the event to
-        // the UserOperation that emitted it. Never fall back to the caller's
-        // claimed address: that would make the sender check compare the
-        // claim with itself and let anyone claim this donation.
-        const inferredFrom = senderToDonationHandler
-          ? senderToDonationHandler.from
-          : this.findUserOperationSenderForLog(
-              receipt.logs,
-              donationTransfer.logIndex,
-            );
+        const funders = handlerCalls
+          ? this.findNativeDonationFunders(
+              handlerCalls,
+              donationTransfer.to,
+              donationTransfer.amount,
+            )
+          : [];
+        // Only use the UserOperation boundary when tracing is unavailable.
+        // An ambiguous or unmatched payout cannot establish a unique funder.
+        const inferredFrom =
+          handlerCalls === null
+            ? this.findUserOperationSenderForLog(
+                receipt.logs,
+                donationTransfer.logIndex,
+              )
+            : funders.length === 1
+              ? funders[0]
+              : null;
 
         if (!inferredFrom) {
           logger.warn(
@@ -1186,9 +1112,10 @@ export class EvmTransactionService implements IChainHandler {
         return null;
       }
 
+      const trace = await this.getValueTrace(networkId, tx.hash);
       const nativeTransfer = this.findBestMatchingInternalTransfer({
         networkId,
-        transfers: internalTransfers,
+        transfers: trace?.transfers ?? [],
         expectedTo: input.toAddress,
         expectedFrom: input.fromAddress,
         expectedAmount: input.amount,
@@ -1581,8 +1508,9 @@ export class EvmTransactionService implements IChainHandler {
         tokenDecimals,
       );
 
-      // Find transfer with closest amount (within 1% tolerance)
       const tolerance = expectedAmountBigInt / BigInt(100); // 1% tolerance
+      let closest: DonationTransferInfo | undefined;
+      let bestDiff = tolerance + BigInt(1);
 
       for (const transfer of matchingTransfers) {
         const diff =
@@ -1590,13 +1518,20 @@ export class EvmTransactionService implements IChainHandler {
             ? transfer.amount - expectedAmountBigInt
             : expectedAmountBigInt - transfer.amount;
 
-        if (diff <= tolerance) {
+        if (diff === BigInt(0)) {
           return transfer;
         }
+        if (diff < bestDiff) {
+          closest = transfer;
+          bestDiff = diff;
+        }
+      }
+      if (closest) {
+        return closest;
       }
     }
 
-    // Return the first matching transfer if no exact match found
+    // Preserve the first recipient match when no amount is within tolerance.
     return matchingTransfers[0];
   }
 

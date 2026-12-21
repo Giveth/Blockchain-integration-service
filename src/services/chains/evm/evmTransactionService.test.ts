@@ -1591,6 +1591,245 @@ describe('EvmTransactionService', () => {
       );
     });
 
+    describe('AA native value traces', () => {
+      const value = ethers.utils.parseEther('2').toHexString();
+      const payment = { from: SMART_ACCOUNT, to: PROJECT_RECIPIENT, value };
+      const verify = (fromAddress = SMART_ACCOUNT, amount = 2) =>
+        evmTransactionService.getTransactionInfo({
+          txHash: TX_HASH,
+          networkId: 8453,
+          symbol: 'ETH',
+          fromAddress,
+          toAddress: PROJECT_RECIPIENT,
+          amount,
+          timestamp: 1600000000,
+        });
+
+      const setup = (logs: ethers.providers.Log[] = []) => {
+        installProvider(8453, { from: ATTACKER, to: ENTRYPOINT_ADDRESS }, logs);
+        return (providers.get(8453) as { send: sinon.SinonStub }).send;
+      };
+
+      for (const flat of [false, true]) {
+        const method = flat ? 'trace_transaction' : 'debug_traceTransaction';
+        const stubTrace = (
+          kind: string,
+          failed: boolean,
+          revertedParent: boolean,
+        ) => {
+          const error = failed ? 'Reverted' : undefined;
+          const parentError = revertedParent ? 'Reverted' : undefined;
+          setup()
+            .withArgs(method)
+            .resolves(
+              flat
+                ? [
+                    { traceAddress: [], action: { callType: 'call' } },
+                    {
+                      traceAddress: [0, 0],
+                      action: { ...payment, callType: kind },
+                      error,
+                    },
+                    {
+                      traceAddress: [0],
+                      action: { callType: 'delegatecall' },
+                      error: parentError,
+                    },
+                  ]
+                : {
+                    type: 'CALL',
+                    calls: [
+                      {
+                        type: 'DELEGATECALL',
+                        error: parentError,
+                        calls: [
+                          { ...payment, type: kind.toUpperCase(), error },
+                        ],
+                      },
+                    ],
+                  },
+            );
+        };
+
+        it(`rejects failed payments in ${method}`, async () => {
+          stubTrace('call', true, false);
+          await expectToAddressMismatch(verify());
+        });
+
+        it(`rejects payments under reverted ancestors in ${method}`, async () => {
+          stubTrace('call', false, true);
+          await expectToAddressMismatch(verify());
+        });
+
+        for (const kind of [
+          'delegatecall',
+          'callcode',
+          'staticcall',
+          'unknown',
+        ]) {
+          it(`ignores ${kind} value in ${method}`, async () => {
+            stubTrace(kind, false, false);
+            await expectToAddressMismatch(verify());
+          });
+        }
+
+        for (const kind of ['create', 'create2']) {
+          it(`accepts a successful ${kind} endowment in ${method}`, async () => {
+            setup()
+              .withArgs(method)
+              .resolves(
+                flat
+                  ? [
+                      { traceAddress: [], action: { callType: 'call' } },
+                      {
+                        traceAddress: [0],
+                        type: kind,
+                        action: { from: SMART_ACCOUNT, value },
+                        result: { address: PROJECT_RECIPIENT },
+                      },
+                    ]
+                  : {
+                      type: 'CALL',
+                      calls: [{ ...payment, type: kind.toUpperCase() }],
+                    },
+              );
+            const result = await verify();
+            expect(result.from).to.equal(SMART_ACCOUNT);
+            expect(result.amount).to.equal(2);
+          });
+        }
+
+        it(`accepts a real payment inside a delegatecall in ${method}`, async () => {
+          stubTrace('call', false, false);
+          const result = await verify();
+          expect(result.from).to.equal(SMART_ACCOUNT);
+          expect(result.amount).to.equal(2);
+        });
+      }
+
+      const handlerCall = (from: string, to: string, raw = value) => ({
+        type: 'CALL',
+        from,
+        to: BASE_HANDLER,
+        value: raw,
+        calls: [{ type: 'CALL', from: BASE_HANDLER, to, value: raw }],
+      });
+      const setupDonation = () =>
+        setup([
+          donationMadeLog({
+            emitter: BASE_HANDLER,
+            recipient: PROJECT_RECIPIENT,
+            token: NATIVE_40,
+            amountRaw: ethers.BigNumber.from(value),
+            logIndex: 0,
+          }),
+          userOperationEventLog(SMART_ACCOUNT, 1),
+        ]);
+
+      for (const missing of ['root', 'parent']) {
+        it(`rejects a flat trace missing its ${missing}`, async () => {
+          setup()
+            .withArgs('trace_transaction')
+            .resolves([
+              {
+                traceAddress: [0, 0],
+                action: { ...payment, callType: 'call' },
+              },
+              {
+                traceAddress: missing === 'root' ? [0] : [],
+                action: { callType: 'call' },
+              },
+            ]);
+          await expectToAddressMismatch(verify());
+        });
+      }
+
+      it('tries trace_transaction when callTracer returns null', async () => {
+        const send = setup();
+        send.withArgs('debug_traceTransaction').resolves(null);
+        send.withArgs('trace_transaction').resolves([
+          { traceAddress: [], action: { callType: 'call' } },
+          { traceAddress: [0], action: { ...payment, callType: 'call' } },
+        ]);
+        expect((await verify()).from).to.equal(SMART_ACCOUNT);
+        expect(send.calledWith('trace_transaction')).to.equal(true);
+      });
+
+      it('uses the UserOperation sender when debug tracing returns opcode logs and flat tracing is unavailable', async () => {
+        const send = setupDonation();
+        send.withArgs('debug_traceTransaction').resolves({ structLogs: [] });
+        expect((await verify(OTHER_SMART_ACCOUNT)).from).to.equal(
+          SMART_ACCOUNT,
+        );
+        expect(send.calledWith('trace_transaction')).to.equal(true);
+      });
+
+      it('rejects a valid leaf trace without a matching payout', async () => {
+        const send = setupDonation();
+        send.withArgs('debug_traceTransaction').resolves({
+          type: 'CALL',
+          from: ATTACKER,
+          to: ENTRYPOINT_ADDRESS,
+          value: '0x0',
+        });
+        await expectToAddressMismatch(verify());
+        expect(send.calledWith('trace_transaction')).to.equal(false);
+      });
+
+      const bundle = (otherRecipient: string) => {
+        setupDonation()
+          .withArgs('debug_traceTransaction')
+          .resolves({
+            type: 'CALL',
+            calls: [
+              handlerCall(OTHER_SMART_ACCOUNT, otherRecipient),
+              handlerCall(SMART_ACCOUNT, PROJECT_RECIPIENT),
+            ],
+          });
+      };
+
+      it('attributes a bundled donation to the funder of its matching payout', async () => {
+        bundle(ATTACKER);
+        expect((await verify(OTHER_SMART_ACCOUNT)).from).to.equal(
+          SMART_ACCOUNT,
+        );
+      });
+
+      it('selects the exact payout when two funders donate similar amounts to the same project', async () => {
+        const secondValue = ethers.utils.parseEther('2.0001').toHexString();
+        const donation = (raw: string, logIndex: number) =>
+          donationMadeLog({
+            emitter: BASE_HANDLER,
+            recipient: PROJECT_RECIPIENT,
+            token: NATIVE_40,
+            amountRaw: ethers.BigNumber.from(raw),
+            logIndex,
+          });
+        const send = setup([
+          donation(value, 0),
+          userOperationEventLog(OTHER_SMART_ACCOUNT, 1),
+          donation(secondValue, 2),
+          userOperationEventLog(SMART_ACCOUNT, 3),
+        ]);
+        send.withArgs('debug_traceTransaction').resolves({
+          type: 'CALL',
+          calls: [
+            handlerCall(OTHER_SMART_ACCOUNT, PROJECT_RECIPIENT),
+            handlerCall(SMART_ACCOUNT, PROJECT_RECIPIENT, secondValue),
+          ],
+        });
+
+        const result = await verify(OTHER_SMART_ACCOUNT, 2.0001);
+        expect(result.from).to.equal(SMART_ACCOUNT);
+        expect(result.amount).to.equal(2.0001);
+      });
+
+      it('rejects ambiguous funders even with a UserOperation event', async () => {
+        bundle(PROJECT_RECIPIENT);
+        await expectToAddressMismatch(verify());
+      });
+    });
+
     it('attributes an AA native donation to its UserOperation sender when traces are unavailable', async () => {
       // Two operations in one bundle; the donation belongs to the second one.
       installProvider(8453, { from: ATTACKER, to: ENTRYPOINT_ADDRESS }, [
